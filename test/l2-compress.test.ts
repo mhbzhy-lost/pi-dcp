@@ -1,8 +1,103 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { extractPatchFiles } from "../src/facts.ts";
+import { formatFoldResult } from "../src/prompts.ts";
 import { createEmptyState, DEFAULT_CONFIG } from "../src/types.ts";
 import { buildFoldEdits, planMonotoneFold } from "../src/l2-compress.ts";
 import { createSession, makeAssistant, makeToolCall, makeToolResult, makeUser, repeatTokens } from "./helpers.ts";
+
+test("extractPatchFiles parses Add/Update/Delete/Move-to directives outside hunks only, deduped in order", () => {
+  const patch = [
+    "*** Begin Patch",
+    "*** Add File: a.ts",
+    "+*** Delete File: added-content-not-a-directive.ts",
+    "*** Update File: b.ts",
+    "@@ ctx",
+    " *** Move to: hunk-context-decoy.ts",
+    "-*** Add File: hunk-removed-decoy.ts",
+    "*** Move to: b-renamed.ts",
+    "*** Delete File: c.ts",
+    "*** Add File: a.ts",
+    "*** End Patch",
+    "trailing garbage",
+  ].join("\n");
+  assert.deepEqual(extractPatchFiles(patch), ["a.ts", "b.ts", "b-renamed.ts", "c.ts"]);
+  assert.deepEqual(extractPatchFiles(""), []);
+});
+
+test("fold footers list touched files from successful edit/apply_patch (Add/Update/Move-to/Delete) and raw-log spill paths, skip failed writes, and count toward the retention ratio", () => {
+  const longPath = (i: number) => `src/components/feature-${i}/${"x".repeat(100)}/file-${i}.ts`;
+  const patch = [
+    "*** Begin Patch",
+    "*** Add File: a.ts",
+    "+export const a = 1;",
+    "*** Update File: b.ts",
+    "@@ ctx",
+    " *** Delete File: hunk-decoy.ts",
+    "-old",
+    "+new",
+    "*** Move to: b-renamed.ts",
+    "*** Delete File: c.ts",
+    ...Array.from({ length: 9 }, (_, i) => `*** Add File: ${longPath(i)}`),
+    "*** End Patch",
+  ].join("\n");
+  // Distinguishing prefix first: the 140-char display cap must still keep the six logs apart.
+  const spillPath = (i: number) => `/tmp/og/build-${i}/${"d".repeat(130)}/out.log`;
+  const sm = createSession();
+  sm.appendMessage(makeUser("Refactor module"));
+  sm.appendMessage(makeAssistant({ toolCalls: [makeToolCall("e1", "edit", { path: "src/edited.ts", edits: [{ oldText: "x", newText: "y" }] })] }));
+  sm.appendMessage(makeToolResult({ toolCallId: "e1", toolName: "edit", text: "ok" }));
+  sm.appendMessage(makeAssistant({ toolCalls: [makeToolCall("p1", "apply_patch", { patch })] }));
+  sm.appendMessage(makeToolResult({ toolCallId: "p1", toolName: "apply_patch", text: "Done!" }));
+  const guard = { truncated: true, originalChars: 90_000, originalLines: 900, keptChars: 15_000 };
+  sm.appendMessage(makeAssistant({ toolCalls: [
+    makeToolCall("w1", "write", { path: "src/failed.ts", content: "x" }),
+    ...Array.from({ length: 6 }, (_, i) => makeToolCall(`b${i}`, "bash", { command: `build ${i}` })),
+  ] }));
+  sm.appendMessage(makeToolResult({ toolCallId: "w1", toolName: "write", text: "EACCES", isError: true }));
+  for (let i = 0; i < 6; i++) sm.appendMessage(makeToolResult({ toolCallId: `b${i}`, toolName: "bash", text: "[output-guard 已截断]", details: { outputGuard: { ...guard, spillPath: spillPath(i) } } }));
+  sm.appendMessage(makeAssistant({ toolCalls: [makeToolCall("r1", "read", { path: "big1.ts" })] }));
+  sm.appendMessage(makeToolResult({ toolCallId: "r1", toolName: "read", text: repeatTokens(2000) }));
+  sm.appendMessage(makeAssistant({ toolCalls: [makeToolCall("r2", "read", { path: "big2.ts" })] }));
+  sm.appendMessage(makeToolResult({ toolCallId: "r2", toolName: "read", text: repeatTokens(2000) }));
+  sm.appendMessage(makeAssistant({ toolCalls: [makeToolCall("cmp1", "compress", { topic: "Refactor module", summary: "Done" })] }));
+
+  const plan = (summary: string) => planMonotoneFold({
+    args: { topic: "Refactor module", summary }, currentToolCallId: "cmp1",
+    contextEntries: sm.buildSessionProjection().entries, state: createEmptyState(), config: DEFAULT_CONFIG,
+  });
+  const res = plan("Done");
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+  const text = formatFoldResult(res.plan);
+  const touched = text.split("### Touched Files\n")[1]!.split("\n\n")[0]!;
+  // 14 files: edited.ts + a.ts/b.ts/b-renamed.ts/c.ts + 9 long paths -> 12 shown + (+2 more)
+  assert.deepEqual(touched.split("\n").slice(0, 6), ["- src/edited.ts", "- a.ts", "- b.ts", "- b-renamed.ts", "- c.ts", `- ${longPath(0).slice(0, 119)}…`]);
+  assert.equal(touched.split("\n").length, 13);
+  assert.equal(touched.split("\n").at(-1), "(+2 more)");
+  assert.ok(!text.includes("hunk-decoy.ts"));
+  assert.ok(!text.includes("src/failed.ts"));
+  assert.ok(!text.includes("added-content-not-a-directive.ts"));
+  const raw = text.split("### Raw Logs\n")[1]!.split("\n");
+  // 6 distinct spill paths, at most 5 shown, each capped at 140 chars
+  assert.equal(raw.length, 5);
+  assert.ok(raw.every((l) => l.startsWith("- /tmp/og/build-") && l.length === 142 && l.endsWith("…")));
+  assert.ok(raw.every((l, i) => i === 0 || l !== raw[i - 1]));
+
+  // summaryTokens counts the fully rendered result (header + footers) plus the summary itself
+  assert.equal(res.plan.summaryTokens, Math.ceil((res.plan.summary.length + text.length) / 4));
+  assert.ok(text.length > 1500, `footers should dominate the budget, got ${text.length} chars`);
+  // Pick a summary the old footnote-blind estimate (topic + summary + preserved + 120 chars) would accept:
+  // it sits half of the footer tokens below the 0.7 * compressedTokens line.
+  const summaryChars = 4 * Math.floor(0.7 * res.plan.compressedTokens - text.length / 8);
+  const blocked = plan("s".repeat(summaryChars));
+  assert.equal(blocked.ok, false);
+  if (!blocked.ok) assert.match(blocked.error, /Summary too large/);
+  // Just under the line with the full render accounted: still accepted
+  const fitting = plan("s".repeat(4 * Math.floor(0.7 * res.plan.compressedTokens - text.length / 4) - 8));
+  assert.equal(fitting.ok, true);
+  if (fitting.ok) assert.ok(fitting.plan.summaryTokens < 0.7 * fitting.plan.compressedTokens);
+});
 
 test("pins first user message (U1) and folds A1..TRn into pure null edits when keepRecentTurns=0", () => {
   const sm = createSession();

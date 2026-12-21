@@ -1,5 +1,7 @@
 import { estimateTokens, type ContextEditEntryDraft, type ProjectedSessionEntry } from "@earendil-works/pi-coding-agent";
-import { buildToolCallIndex, isEditableEntry, isVisibleAssistant } from "./state.ts";
+import { extractFoldFacts } from "./facts.ts";
+import { formatFoldResult } from "./prompts.ts";
+import { buildToolCallIndex, isEditableEntry, isVisibleAssistant, isVisibleUser } from "./state.ts";
 import type { DcpConfig, DcpStateData, PendingCompressPlan } from "./types.ts";
 
 export interface CompressArgs {
@@ -9,10 +11,6 @@ export interface CompressArgs {
 }
 
 export type FoldPlanResult = { ok: true; plan: PendingCompressPlan } | { ok: false; error: string };
-
-function isVisibleUser(pe: ProjectedSessionEntry): boolean {
-  return pe.messages.length > 0 && pe.sourceEntry.type === "message" && pe.sourceEntry.message.role === "user";
-}
 
 function extractUserText(pe: ProjectedSessionEntry): string {
   const m = pe.messages[0];
@@ -122,15 +120,22 @@ export function planMonotoneFold(params: {
     }
     if (compressedTokens < config.compress.minFoldTokens) return { ok: false, error: `Span too small to fold (~${compressedTokens} < ${config.compress.minFoldTokens} tokens).` };
     const preservedUsersText = preservedUsers.join("\n");
-    const summaryTokens = Math.ceil((topic.length + summary.length + preservedUsersText.length + 120) / 4);
-    if (summaryTokens >= compressedTokens * config.compress.maxRetentionRatio) {
-      return { ok: false, error: `Summary too large (~${summaryTokens} vs ~${compressedTokens} tokens; ratio >= ${config.compress.maxRetentionRatio}).` };
-    }
     const foldedEntryIds = sortedIdx.map((i) => contextEntries[i]!.sourceEntry.id);
-    return {
-      ok: true,
-      plan: { toolCallId: currentToolCallId, topic, summary, foldedEntryIds, endEntryId: foldedEntryIds[foldedEntryIds.length - 1]!, foldedAfterLastUser, keepRecentTurns, preservedUsersText, compressedTokens, summaryTokens, foldNumber: state.foldCount + 1 },
+    const plan: PendingCompressPlan = {
+      toolCallId: currentToolCallId, topic, summary, foldedEntryIds, endEntryId: foldedEntryIds[foldedEntryIds.length - 1]!, foldedAfterLastUser, keepRecentTurns, preservedUsersText,
+      ...extractFoldFacts(sortedIdx, contextEntries, byCallId), compressedTokens, summaryTokens: 0, foldNumber: state.foldCount + 1,
     };
+    // Retention budget counts the fully rendered result (header, preserved prompts, Touched Files / Raw Logs footers) plus the
+    // summary itself, so footers can never push the real retention past maxRetentionRatio. Iterate until the digit count settles.
+    for (let pass = 0; pass < 3; pass++) {
+      const next = Math.ceil((summary.length + formatFoldResult(plan).length) / 4);
+      if (next === plan.summaryTokens) break;
+      plan.summaryTokens = next;
+    }
+    if (plan.summaryTokens >= compressedTokens * config.compress.maxRetentionRatio) {
+      return { ok: false, error: `Summary too large (~${plan.summaryTokens} vs ~${compressedTokens} tokens; ratio >= ${config.compress.maxRetentionRatio}).` };
+    }
+    return { ok: true, plan };
   };
 
   const afterStart = Math.max(lastUserIdx + 1, prevEndIdx + 1);
@@ -146,6 +151,19 @@ export function planMonotoneFold(params: {
     }
   }
   return afterRes;
+}
+
+/** Tokens L2 could still fold after `sinceIndex` (editable, non-protected entries); drives the long-iteration nudge. */
+export function estimateFoldableTokensSince(contextEntries: readonly ProjectedSessionEntry[], state: DcpStateData, sinceIndex: number): number {
+  const { resultEntryIdsByCallId } = buildToolCallIndex(contextEntries);
+  const protectedIds = collectProtectedFoldIds(contextEntries, state, resultEntryIdsByCallId);
+  let tokens = 0;
+  for (let i = Math.max(0, sinceIndex + 1); i < contextEntries.length; i++) {
+    const pe = contextEntries[i]!;
+    if (pe.messages.length === 0 || !isEditableEntry(pe.sourceEntry) || protectedIds.has(pe.sourceEntry.id)) continue;
+    for (const m of pe.messages) tokens += estimateTokens(m);
+  }
+  return tokens;
 }
 
 export function buildFoldEdits(plan: PendingCompressPlan): ContextEditEntryDraft[] {

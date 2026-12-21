@@ -1,9 +1,9 @@
 import type { ExtensionAPI, SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { planL1Prune } from "./l1-prune.ts";
-import { buildFoldEdits, planMonotoneFold } from "./l2-compress.ts";
-import { COMPRESS_SYSTEM_SECTION, formatFoldResult, formatNudgeMessage } from "./prompts.ts";
-import { countAssistantTurnsSince, reconstructState, sanitizeContextEditDrafts } from "./state.ts";
+import { buildFoldEdits, estimateFoldableTokensSince, planMonotoneFold } from "./l2-compress.ts";
+import { COMPRESS_SYSTEM_SECTION, formatFoldResult, formatLongIterationNudge, formatNudgeMessage } from "./prompts.ts";
+import { countAssistantTurnsSince, reconstructState, resolveAnchorIndex, sanitizeContextEditDrafts } from "./state.ts";
 import { loadConfig, NUDGE_CUSTOM_TYPE, STATE_CUSTOM_TYPE, type DcpStateData, type PendingCompressPlan } from "./types.ts";
 
 const CompressParams = Type.Object({
@@ -52,13 +52,14 @@ export function registerPiDcp(pi: ExtensionAPI, options?: { cwd?: string; agentD
     const contextEntries = event.context.contextEntries;
     const state = reconstructState(ctx.sessionManager.getBranch());
     const foldEdits = plan ? buildFoldEdits(plan) : [];
-    const foldEndIdx = plan ? contextEntries.findIndex((pe) => pe.sourceEntry.id === plan.endEntryId) : -1;
+    // The fold drops everything from its first entry onwards, so only L1 edits after that point ride for free.
+    const foldStartIdx = plan ? contextEntries.findIndex((pe) => pe.sourceEntry.id === plan.foldedEntryIds[0]) : -1;
     const l1 = planL1Prune({
       contextEntries, state, config,
       cwd: ctx.cwd || ctx.sessionManager.getCwd(),
       sessionId: ctx.sessionManager.getSessionId(),
       excludeEntryIds: new Set(plan?.foldedEntryIds ?? []),
-      piggybackAfterIndex: foldEndIdx >= 0 ? foldEndIdx : undefined,
+      piggybackAfterIndex: foldStartIdx >= 0 ? foldStartIdx : undefined,
     });
 
     const sanitized = sanitizeContextEditDrafts([...foldEdits, ...l1.edits], contextEntries);
@@ -82,12 +83,18 @@ export function registerPiDcp(pi: ExtensionAPI, options?: { cwd?: string; agentD
     }
 
     const usage = ctx.getContextUsage();
-    const shouldNudge = config.compress.enabled && !appliedFold && event.toolResults.length > 0 &&
-      typeof usage?.percent === "number" && usage.percent >= config.compress.nudgePercent &&
-      countAssistantTurnsSince(contextEntries, [state.lastFoldEndEntryId, state.lastNudgeEntryId]) >= config.compress.nudgeMinTurns;
-    if (shouldNudge && typeof usage?.percent === "number") {
+    const percent = typeof usage?.percent === "number" ? usage.percent : null;
+    const anchorIdx = resolveAnchorIndex(contextEntries, [state.lastFoldEndEntryId, state.lastNudgeEntryId], true);
+    const turnsSince = countAssistantTurnsSince(contextEntries, [], anchorIdx);
+    const byPercent = percent !== null && percent >= config.compress.nudgePercent && turnsSince >= config.compress.nudgeMinTurns;
+    // Long iteration: many turns since the last fold / prompt / nudge and a foldable backlog of >= 2 * minFoldTokens.
+    const foldable = turnsSince >= config.compress.nudgeAfterTurns ? estimateFoldableTokensSince(contextEntries, state, anchorIdx) : 0;
+    const nudge = config.compress.enabled && !appliedFold && event.toolResults.length > 0
+      ? byPercent && percent !== null ? formatNudgeMessage(percent) : foldable >= 2 * config.compress.minFoldTokens ? formatLongIterationNudge(turnsSince, foldable) : null
+      : null;
+    if (nudge) {
       ensureState().lastNudgeEntryId = event.messageEntryId;
-      newDrafts.push({ type: "custom_message", customType: NUDGE_CUSTOM_TYPE, content: formatNudgeMessage(usage.percent), display: false });
+      newDrafts.push({ type: "custom_message", customType: NUDGE_CUSTOM_TYPE, content: nudge, display: false });
     }
     if (nextState) newDrafts.push({ type: "custom", customType: STATE_CUSTOM_TYPE, data: nextState });
     return newDrafts.length ? { entries: [...event.entries, ...newDrafts] } : undefined;

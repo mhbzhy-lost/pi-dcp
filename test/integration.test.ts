@@ -21,15 +21,21 @@ import { createSession, makeAssistant, makeToolCall, makeToolResult, makeUser, r
 
 interface Harness {
   tools: Map<string, ToolDefinition>;
+  /** Number of pi.registerCommand calls: must stay 0 (zero-human-intervention gate). */
+  readonly commandCount: number;
   emit: (event: string, payload: any, ctx: any) => Promise<any>;
 }
 
 function createHarness(cwd: string, options?: { agentDir?: string; warn?: (m: string) => void }): Harness {
   const tools = new Map<string, ToolDefinition>();
   const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+  let commandCount = 0;
   const pi = {
     registerTool(tool: ToolDefinition) {
       tools.set(tool.name, tool);
+    },
+    registerCommand() {
+      commandCount++;
     },
     on(event: string, handler: (event: any, ctx: any) => any) {
       const list = handlers.get(event) ?? [];
@@ -41,6 +47,9 @@ function createHarness(cwd: string, options?: { agentDir?: string; warn?: (m: st
   registerPiDcp(pi, { cwd, agentDir: options?.agentDir, warn: options?.warn });
   return {
     tools,
+    get commandCount() {
+      return commandCount;
+    },
     async emit(event, payload, ctx) {
       let last: any;
       for (const h of handlers.get(event) ?? []) {
@@ -108,6 +117,9 @@ test("before_agent_start sets systemPromptOptions.sections['dcp'] without return
   const compressTool = h.tools.get("compress");
   assert.ok(compressTool);
   assert.equal(compressTool.exposure, "model-only");
+  // Zero slash commands, and the model-only compress tool is the only registered tool.
+  assert.equal(h.commandCount, 0);
+  assert.deepEqual([...h.tools.keys()], ["compress"]);
 
   const sections: Record<string, string> = {};
   const res = await h.emit("before_agent_start", { systemPrompt: "base", systemPromptOptions: { sections } }, {});
@@ -267,7 +279,8 @@ test("turn_end ignores leaked pendingCompress if event.message does not contain 
   assert.notEqual(execRes.isError, true);
 
   // Simulate host missing turn_end for cmp1 and firing turn_end on a different subsequent assistant turn
-  const otherA = sm.appendMessage(makeAssistant({ text: "unrelated later turn" }));
+  // (stamped "now" so the prefix cache is warm and L1 has no reason to touch the 4000-token read either)
+  const otherA = sm.appendMessage(makeAssistant({ text: "unrelated later turn", timestamp: Date.now() }));
   const leakedRes = await h.emit("turn_end", makeTurnEnd(sm, otherA, []), ctx);
   assert.equal(leakedRes, undefined);
   fs.rmSync(dir, { recursive: true, force: true });
@@ -332,5 +345,120 @@ test("failed compress co-issued with sibling bash does not block later compress 
     supportsUsageInStreaming: false, maxTokensField: "max_tokens", requiresToolResultName: false,
     requiresAssistantAfterToolResult: false, requiresThinkingAsText: false, thinkingFormat: "openai",
   } as Parameters<typeof convertOpenAIMessages>[2]).length >= 6);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function serializeAll(llm: ReturnType<typeof convertToLlm>) {
+  const transcript = normalizeContext({ systemPrompt: "sys", messages: llm });
+  const anthropic = transformMessages(llm, ANTHROPIC_MODEL).map((m) => m.role);
+  for (let i = 1; i < anthropic.length; i++) assert.ok(!(anthropic[i - 1] === "assistant" && anthropic[i] === "assistant"), `consecutive assistants: ${anthropic.join(",")}`);
+  const google = convertGoogleMessages(GOOGLE_MODEL, transcript);
+  for (let i = 1; i < google.length; i++) assert.ok(!(google[i - 1]!.role === "model" && google[i]!.role === "model"), "consecutive Gemini model turns");
+  const openai = convertOpenAIMessages(OPENAI_MODEL, transcript, {
+    supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: false,
+    supportsUsageInStreaming: false, maxTokensField: "max_tokens", requiresToolResultName: false,
+    requiresAssistantAfterToolResult: false, requiresThinkingAsText: false, thinkingFormat: "openai",
+  } as Parameters<typeof convertOpenAIMessages>[2]);
+  return { anthropic, google: google.length, openai: openai.length };
+}
+
+test("long-iteration nudge fires after nudgeAfterTurns tool-loop turns once foldable tokens reach 2*minFoldTokens, even at low percent", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-int-long-"));
+  const sm = createSession(dir);
+  const h = createHarness(dir, { agentDir: path.join(dir, "agent") });
+  const ctx = makeCtx(sm, { tokens: 20_000, contextWindow: 200_000, percent: 10 });
+  sm.appendMessage(makeUser("work"));
+  let lastA = "", lastTr = "", sawDrafts = false;
+  for (let i = 1; i <= 18; i++) {
+    lastA = sm.appendMessage(makeAssistant({ toolCalls: [makeToolCall(`c${i}`, "grep", { pattern: `p${i}` })] }));
+    lastTr = sm.appendMessage(makeToolResult({ toolCallId: `c${i}`, toolName: "grep", text: repeatTokens(400) }));
+    const res = await h.emit("turn_end", makeTurnEnd(sm, lastA, [lastTr]), ctx);
+    if (i < 18) sawDrafts ||= res !== undefined;
+    else {
+      assert.ok(res?.entries?.length > 0, "18th tool-loop turn must nudge");
+      const nudge = res.entries.find((d: SessionBoundaryDraft) => d.type === "custom_message" && d.customType === NUDGE_CUSTOM_TYPE);
+      assert.ok(nudge);
+      assert.equal(nudge.display, false);
+      assert.match(nudge.content, /18 assistant turns/);
+      applyDrafts(sm, res.entries);
+      const llm = convertToLlm(sm.buildSessionProjection().messages);
+      assert.deepEqual(llm.slice(-3).map((m) => m.role), ["assistant", "toolResult", "user"]);
+    }
+  }
+  assert.equal(sawDrafts, false, "no drafts before the 18th turn");
+  assert.equal(h.commandCount, 0);
+
+  // Many tiny turns never reach the foldable-token floor: no nudge at all.
+  const sm2 = createSession(dir);
+  const ctx2 = makeCtx(sm2, { tokens: 20_000, contextWindow: 200_000, percent: 10 });
+  sm2.appendMessage(makeUser("work"));
+  for (let i = 1; i <= 22; i++) {
+    const a = sm2.appendMessage(makeAssistant({ toolCalls: [makeToolCall(`t${i}`, "grep", { pattern: `p${i}` })] }));
+    const tr = sm2.appendMessage(makeToolResult({ toolCallId: `t${i}`, toolName: "grep", text: "short" }));
+    assert.equal(await h.emit("turn_end", makeTurnEnd(sm2, a, [tr]), ctx2), undefined);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("spillPath placeholders, old-error masking and fold footers survive Anthropic, Gemini and OpenAI serializers", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-int-facts-"));
+  const agentDir = path.join(dir, "agent");
+  fs.mkdirSync(agentDir, { recursive: true });
+  // L1 already reclaimed the big outputs, so the post-L1 span is small: let it fold anyway.
+  fs.writeFileSync(path.join(agentDir, "dcp.json"), JSON.stringify({ tailProtectTurns: 2, tailProtectTokens: 0, spillDir: path.join(dir, "spill"), compress: { minFoldTokens: 200 } }));
+  const sm = createSession(dir);
+  const h = createHarness(dir, { agentDir });
+  const ctx = makeCtx(sm, { tokens: 60_000, contextWindow: 200_000, percent: 30 });
+  const guard = { truncated: true, originalChars: 90_000, originalLines: 900, keptChars: 15_000 };
+  sm.appendMessage(makeUser("Investigate and refactor"));
+  const a1 = sm.appendMessage(makeAssistant({ toolCalls: [
+    makeToolCall("b1", "bash", { command: "npm test" }),
+    makeToolCall("q1", "mcp__demo__query", { q: "x" }),
+    makeToolCall("b2", "bash", { command: "make build" }),
+  ] }));
+  sm.appendMessage(makeToolResult({ toolCallId: "b1", toolName: "bash", text: repeatTokens(2500), details: { outputGuard: { ...guard, spillPath: "/tmp/og-raw.txt" } } }));
+  sm.appendMessage(makeToolResult({ toolCallId: "q1", toolName: "mcp__demo__query", text: repeatTokens(2500), details: { outputGuard: { ...guard, spillPath: "/tmp/og-mcp.txt" } } }));
+  const errTr = sm.appendMessage(makeToolResult({ toolCallId: "b2", toolName: "bash", text: "Error: build failed\n" + repeatTokens(2500, "gcc"), isError: true }));
+  sm.appendMessage(makeAssistant({ toolCalls: [makeToolCall("e1", "edit", { path: "src/a.ts", edits: [{ oldText: "x", newText: "y" }] })] }));
+  sm.appendMessage(makeToolResult({ toolCallId: "e1", toolName: "edit", text: "ok" }));
+  sm.appendMessage(makeAssistant({ toolCalls: [makeToolCall("p1", "apply_patch", { patch: "*** Begin Patch\n*** Add File: docs/new.md\n+x\n*** Delete File: docs/old.md\n*** End Patch" })] }));
+  sm.appendMessage(makeToolResult({ toolCallId: "p1", toolName: "apply_patch", text: "Done!" }));
+  const a4 = sm.appendMessage(makeAssistant({ toolCalls: [makeToolCall("ls1", "bash", { command: "ls" })] }));
+  sm.appendMessage(makeToolResult({ toolCallId: "ls1", toolName: "bash", text: "a b c" }));
+  const a5 = sm.appendMessage(makeAssistant({ text: "t2" }));
+  void a1; void a4;
+
+  // a5 ends: session timestamps are far in the past (cold cache), so L1 masks b1/q1/b2, reusing both spill paths and spilling the error once.
+  const turn1 = await h.emit("turn_end", makeTurnEnd(sm, a5, []), ctx);
+  assert.ok(turn1?.entries?.length > 0);
+  const l1Texts = (turn1.entries as SessionBoundaryDraft[]).filter((d): d is Extract<SessionBoundaryDraft, { type: "context_edit" }> => d.type === "context_edit").map((d) => String(d.replacement?.content));
+  assert.equal(l1Texts.length, 3);
+  assert.ok(l1Texts.some((t) => t.includes("Full output: /tmp/og-raw.txt")));
+  assert.ok(l1Texts.some((t) => t.includes("mcp__demo__query") && t.includes("Full output: /tmp/og-mcp.txt")));
+  const errPlaceholder = l1Texts.find((t) => t.includes("error masked"))!;
+  assert.ok(errPlaceholder.includes("Error: build failed … gcc "));
+  assert.ok(errPlaceholder.includes(`Full output: ${path.join(dir, "spill")}`));
+  assert.equal(fs.readFileSync(path.join(dir, "spill", sm.getSessionId(), `${errTr}.log`), "utf8").split("\n")[0], "Error: build failed");
+  applyDrafts(sm, turn1.entries);
+  const afterL1 = serializeAll(convertToLlm(sm.buildSessionProjection().messages));
+  // 12 LLM messages: Gemini merges the three consecutive toolResults into one user turn (10), OpenAI adds a system turn (13).
+  assert.deepEqual([afterL1.google, afterL1.openai], [10, 13]);
+
+  // Fold: deterministic footers travel inside the compress tool result the model actually sees.
+  const cmpA = sm.appendMessage(makeAssistant({ toolCalls: [makeToolCall("cmp1", "compress", { topic: "Refactor module", summary: "Done" })] }));
+  const exec = await h.tools.get("compress")!.execute("cmp1", { topic: "Refactor module", summary: "Done" }, undefined, undefined, ctx as any);
+  assert.notEqual(exec.isError, true);
+  const cmpText = exec.content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+  assert.match(cmpText, /### Touched Files\n- src\/a\.ts\n- docs\/new\.md\n- docs\/old\.md\n/);
+  const raw = cmpText.split("### Raw Logs\n")[1]!.split("\n").map((l) => l.slice(2));
+  assert.deepEqual(raw, ["/tmp/og-raw.txt", "/tmp/og-mcp.txt", path.join(dir, "spill", sm.getSessionId(), `${errTr}.log`)]);
+  assert.equal((exec.details as any).summaryTokens, Math.ceil(("Done".length + cmpText.length) / 4));
+  const cmpTr = sm.appendMessage(makeToolResult({ toolCallId: "cmp1", toolName: "compress", text: cmpText }));
+  const turn2 = await h.emit("turn_end", makeTurnEnd(sm, cmpA, [cmpTr]), ctx);
+  assert.ok(turn2?.entries?.length > 0);
+  applyDrafts(sm, turn2.entries);
+  const final = serializeAll(convertToLlm(sm.buildSessionProjection().messages));
+  assert.deepEqual(final, { anthropic: ["user", "assistant", "toolResult"], google: 3, openai: 4 });
+  assert.equal(h.commandCount, 0);
   fs.rmSync(dir, { recursive: true, force: true });
 });

@@ -8,6 +8,7 @@ import { DEFAULT_CONFIG, loadConfig } from "../src/types.ts";
 test("package.json declares pi.extensions pointing to ./index.ts, type module, and exact pinned pi devDependencies", () => {
   const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8"));
   assert.equal(pkg.name, "@mhbzhy-lost/pi-dcp");
+  assert.equal(pkg.version, "1.1.0");
   assert.equal(pkg.type, "module");
   assert.equal(pkg.license, "MIT");
   assert.deepEqual(pkg.pi, { extensions: ["./index.ts"] });
@@ -34,19 +35,23 @@ test("loadConfig merges agentDir/dcp.json and cwd/.pi/dcp.json with project over
   fs.mkdirSync(path.join(projDir, ".pi"), { recursive: true });
   fs.writeFileSync(
     path.join(agentDir, "dcp.json"),
-    JSON.stringify({ tailProtectTurns: 8, minBatchSaveTokens: 15000, compress: { nudgePercent: 70 } }),
+    JSON.stringify({ tailProtectTurns: 8, minBatchSaveTokens: 15000, recomputePenaltyRatio: 0.5, pruneOldErrors: false, compress: { nudgePercent: 70, nudgeAfterTurns: 12 } }),
   );
   fs.writeFileSync(
     path.join(projDir, ".pi", "dcp.json"),
-    JSON.stringify({ tailProtectTurns: 4, compress: { minFoldTokens: 5000 } }),
+    JSON.stringify({ tailProtectTurns: 4, compress: { minFoldTokens: 5000, nudgeAfterTurns: 24 } }),
   );
   const warnings: string[] = [];
   const cfg = loadConfig(projDir, { agentDir, warn: (m) => warnings.push(m) });
   assert.equal(cfg.tailProtectTurns, 4);
   assert.equal(cfg.minBatchSaveTokens, 15000);
+  assert.equal(cfg.recomputePenaltyRatio, 0.5);
+  assert.equal(cfg.pruneOldErrors, false);
   assert.equal(cfg.compress.nudgePercent, 70);
   assert.equal(cfg.compress.minFoldTokens, 5000);
+  assert.equal(cfg.compress.nudgeAfterTurns, 24);
   assert.equal(cfg.compress.maxRetentionRatio, DEFAULT_CONFIG.compress.maxRetentionRatio);
+  assert.equal(DEFAULT_CONFIG.pruneOldErrors, true);
   assert.equal(warnings.length, 0);
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -64,16 +69,24 @@ test("loadConfig warns and falls back to defaults on malformed JSON, unknown key
       bogusKey: true,
       tailProtectTurns: -5,
       minBatchSaveTokens: 12000,
-      compress: { maxRetentionRatio: 1.5, unknownSub: 1, nudgePercent: 80 },
+      recomputePenaltyRatio: 5,
+      pruneOldErrors: "yes",
+      compress: { maxRetentionRatio: 1.5, unknownSub: 1, nudgePercent: 80, nudgeAfterTurns: 2 },
     }),
   );
   const warnings: string[] = [];
   const cfg = loadConfig(projDir, { agentDir, warn: (m) => warnings.push(m) });
   assert.equal(cfg.minBatchSaveTokens, 12000);
   assert.equal(cfg.tailProtectTurns, DEFAULT_CONFIG.tailProtectTurns);
+  assert.equal(cfg.recomputePenaltyRatio, DEFAULT_CONFIG.recomputePenaltyRatio);
+  assert.equal(cfg.pruneOldErrors, DEFAULT_CONFIG.pruneOldErrors);
+  assert.equal(cfg.compress.nudgeAfterTurns, DEFAULT_CONFIG.compress.nudgeAfterTurns);
   assert.equal(cfg.compress.maxRetentionRatio, DEFAULT_CONFIG.compress.maxRetentionRatio);
   assert.equal(cfg.compress.nudgePercent, 80);
-  assert.ok(warnings.length >= 4, `expected >= 4 warnings, got ${warnings.length}: ${warnings.join("; ")}`);
+  assert.ok(warnings.some((w) => /Invalid pruneOldErrors/.test(w)));
+  assert.ok(warnings.some((w) => /recomputePenaltyRatio/.test(w)));
+  assert.ok(warnings.some((w) => /compress\.nudgeAfterTurns/.test(w)));
+  assert.ok(warnings.length >= 7, `expected >= 7 warnings, got ${warnings.length}: ${warnings.join("; ")}`);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -143,24 +156,24 @@ test("reconstructState follows active branch after /tree branch switch", () => {
   assert.equal(restored.lastNudgeEntryId, a1);
 });
 
-test("detectCacheStatus marks cold on cacheRead===0&&cacheWrite>0 or TTL gap, warm/unknown on non-reporting provider", () => {
-  const sm = createSession();
-  sm.appendMessage(makeUser("u1"));
-  sm.appendMessage(makeAssistant({ text: "a1", usage: { cacheRead: 0, cacheWrite: 0 }, timestamp: 1000 }));
-  sm.appendMessage(makeAssistant({ text: "a2", usage: { cacheRead: 0, cacheWrite: 0 }, timestamp: 2000 }));
-  assert.equal(detectCacheStatus(sm.buildSessionProjection().entries, 300_000).isCold, false);
-
-  const smColdWrite = createSession();
-  smColdWrite.appendMessage(makeUser("u1"));
-  smColdWrite.appendMessage(makeAssistant({ text: "a1", usage: { cacheRead: 0, cacheWrite: 5000 }, timestamp: 1000 }));
-  smColdWrite.appendMessage(makeAssistant({ text: "a2", usage: { cacheRead: 0, cacheWrite: 6000 }, timestamp: 2000 }));
-  assert.equal(detectCacheStatus(smColdWrite.buildSessionProjection().entries, 300_000).isCold, true);
-
-  const smTtl = createSession();
-  smTtl.appendMessage(makeUser("u1"));
-  smTtl.appendMessage(makeAssistant({ text: "a1", usage: { cacheRead: 4000, cacheWrite: 0 }, timestamp: 1000 }));
-  smTtl.appendMessage(makeAssistant({ text: "a2", usage: { cacheRead: 4000, cacheWrite: 0 }, timestamp: 400_000 }));
-  assert.equal(detectCacheStatus(smTtl.buildSessionProjection().entries, 300_000).isCold, true);
+test("detectCacheStatus treats only elapsed wall time beyond cacheTtlMs as cold; fresh cacheWrite, clock rollback and missing timestamp stay warm", () => {
+  const entriesWith = (usage: { cacheRead: number; cacheWrite: number }, timestamp: number) => {
+    const sm = createSession();
+    sm.appendMessage(makeUser("u1"));
+    sm.appendMessage(makeAssistant({ text: "a1", usage, timestamp }));
+    return sm.buildSessionProjection().entries;
+  };
+  // A just-finished cacheWrite (50ms ago) is a warm cache, never a cold one
+  assert.deepEqual(detectCacheStatus(entriesWith({ cacheRead: 0, cacheWrite: 6000 }, 1000), 300_000, 1050), { isCold: false, prevCacheRead: 0, elapsedMs: 50 });
+  assert.deepEqual(detectCacheStatus(entriesWith({ cacheRead: 4000, cacheWrite: 0 }, 1000), 300_000, 1050), { isCold: false, prevCacheRead: 4000, elapsedMs: 50 });
+  // A long-running tool crossed the TTL: the cache really expired
+  assert.deepEqual(detectCacheStatus(entriesWith({ cacheRead: 4000, cacheWrite: 0 }, 1000), 300_000, 351_000), { isCold: true, prevCacheRead: 4000, elapsedMs: 350_000 });
+  // Clock rollback (nowMs < timestamp) and missing timestamp degrade safely with elapsedMs null
+  assert.deepEqual(detectCacheStatus(entriesWith({ cacheRead: 4000, cacheWrite: 0 }, 1000), 300_000, 900), { isCold: false, prevCacheRead: 4000, elapsedMs: null });
+  assert.deepEqual(detectCacheStatus(entriesWith({ cacheRead: 4000, cacheWrite: 0 }, 0), 300_000, 900_000), { isCold: false, prevCacheRead: 4000, elapsedMs: null });
+  // Non-reporting provider is judged purely by elapsed time; no assistant yet is unknown/warm
+  assert.deepEqual(detectCacheStatus(entriesWith({ cacheRead: 0, cacheWrite: 0 }, 1000), 300_000, 900_000), { isCold: true, prevCacheRead: 0, elapsedMs: 899_000 });
+  assert.deepEqual(detectCacheStatus(createSession().buildSessionProjection().entries, 300_000, 5000), { isCold: false, prevCacheRead: null, elapsedMs: null });
 });
 
 test("sanitizeContextEditDrafts filters invalid/omitted targets and prefers null over non-null on duplicate targetId", () => {

@@ -13,12 +13,16 @@ export interface ToolCallInfo {
 export interface CacheStatus {
   isCold: boolean;
   prevCacheRead: number | null;
-  gapMs: number | null;
+  elapsedMs: number | null;
 }
 
 export function isVisibleAssistant(msg: unknown): msg is AssistantMessage {
   const a = msg as AssistantMessage | undefined;
   return Boolean(a && a.role === "assistant" && a.stopReason !== "error" && a.stopReason !== "aborted");
+}
+
+export function isVisibleUser(pe: ProjectedSessionEntry): boolean {
+  return pe.messages.length > 0 && pe.sourceEntry.type === "message" && pe.sourceEntry.message.role === "user";
 }
 
 export function isEditableEntry(entry: SessionEntry): boolean {
@@ -77,19 +81,18 @@ export function buildToolCallIndex(contextEntries: readonly ProjectedSessionEntr
   return { byCallId, resultEntryIdsByCallId };
 }
 
-export function detectCacheStatus(contextEntries: readonly ProjectedSessionEntry[], cacheTtlMs: number): CacheStatus {
-  const found: AssistantMessage[] = [];
-  for (let i = contextEntries.length - 1; i >= 0 && found.length < 2; i--) {
-    for (const msg of contextEntries[i]!.messages) {
-      if (isVisibleAssistant(msg)) { found.push(msg); if (found.length === 2) break; }
-    }
-  }
-  const latest = found[0];
-  if (!latest) return { isCold: false, prevCacheRead: null, gapMs: null };
-  const gapMs = found[1] ? latest.timestamp - found[1].timestamp : null;
-  const cacheRead = typeof latest.usage?.cacheRead === "number" ? latest.usage.cacheRead : null;
-  const cacheWrite = typeof latest.usage?.cacheWrite === "number" ? latest.usage.cacheWrite : 0;
-  return { isCold: (cacheRead === 0 && cacheWrite > 0) || (gapMs !== null && gapMs > cacheTtlMs), prevCacheRead: cacheRead, gapMs };
+/**
+ * Cold only when the latest visible assistant message is older than `cacheTtlMs` (e.g. a long-running tool crossed the
+ * TTL). A just-finished `cacheWrite` is warm; a missing `timestamp` or a clock rollback degrades safely to warm.
+ */
+export function detectCacheStatus(contextEntries: readonly ProjectedSessionEntry[], cacheTtlMs: number, nowMs = Date.now()): CacheStatus {
+  let latest: AssistantMessage | undefined;
+  for (let i = contextEntries.length - 1; i >= 0 && !latest; i--) latest = contextEntries[i]!.messages.find(isVisibleAssistant);
+  const prevCacheRead = latest && typeof latest.usage?.cacheRead === "number" ? latest.usage.cacheRead : null;
+  const ts = latest?.timestamp;
+  if (typeof ts !== "number" || ts <= 0 || nowMs < ts) return { isCold: false, prevCacheRead, elapsedMs: null };
+  const elapsedMs = nowMs - ts;
+  return { isCold: elapsedMs > cacheTtlMs, prevCacheRead, elapsedMs };
 }
 
 export function sanitizeContextEditDrafts(drafts: readonly ContextEditEntryDraft[], contextEntries: readonly ProjectedSessionEntry[]): ContextEditEntryDraft[] {
@@ -105,9 +108,20 @@ export function sanitizeContextEditDrafts(drafts: readonly ContextEditEntryDraft
   return [...byTarget.values()];
 }
 
-export function countAssistantTurnsSince(contextEntries: readonly ProjectedSessionEntry[], sinceEntryIds: readonly (string | null)[]): number {
-  let start = -1;
+/** Most recent index among the given entry ids and (optionally) the latest visible user message, or -1. */
+export function resolveAnchorIndex(contextEntries: readonly ProjectedSessionEntry[], sinceEntryIds: readonly (string | null)[], includeLastUser = false): number {
+  let start = includeLastUser ? findLastIndex(contextEntries, isVisibleUser) : -1;
   for (const id of sinceEntryIds) if (id) start = Math.max(start, contextEntries.findIndex((pe) => pe.sourceEntry.id === id));
+  return start;
+}
+
+function findLastIndex(entries: readonly ProjectedSessionEntry[], pred: (pe: ProjectedSessionEntry) => boolean): number {
+  for (let i = entries.length - 1; i >= 0; i--) if (pred(entries[i]!)) return i;
+  return -1;
+}
+
+export function countAssistantTurnsSince(contextEntries: readonly ProjectedSessionEntry[], sinceEntryIds: readonly (string | null)[], sinceIndex = -1): number {
+  const start = Math.max(sinceIndex, resolveAnchorIndex(contextEntries, sinceEntryIds));
   let turns = 0;
   for (let i = start + 1; i < contextEntries.length; i++) if (contextEntries[i]!.messages.some(isVisibleAssistant)) turns++;
   return turns;
