@@ -84,13 +84,14 @@ export function registerPiDcp(pi: ExtensionAPI, options?: { cwd?: string; agentD
 
     const usage = ctx.getContextUsage();
     const percent = typeof usage?.percent === "number" ? usage.percent : null;
+    const pctTurns = countAssistantTurnsSince(contextEntries, [state.lastFoldEndEntryId, state.lastNudgeEntryId]);
     const anchorIdx = resolveAnchorIndex(contextEntries, [state.lastFoldEndEntryId, state.lastNudgeEntryId], true);
-    const turnsSince = countAssistantTurnsSince(contextEntries, [], anchorIdx);
-    const byPercent = percent !== null && percent >= config.compress.nudgePercent && turnsSince >= config.compress.nudgeMinTurns;
+    const iterTurns = countAssistantTurnsSince(contextEntries, [], anchorIdx);
+    const byPercent = percent !== null && percent >= config.compress.nudgePercent && pctTurns >= config.compress.nudgeMinTurns;
     // Long iteration: many turns since the last fold / prompt / nudge and a foldable backlog of >= 2 * minFoldTokens.
-    const foldable = turnsSince >= config.compress.nudgeAfterTurns ? estimateFoldableTokensSince(contextEntries, state, anchorIdx) : 0;
+    const foldable = iterTurns >= config.compress.nudgeAfterTurns ? estimateFoldableTokensSince(contextEntries, state, anchorIdx) : 0;
     const nudge = config.compress.enabled && !appliedFold && event.toolResults.length > 0
-      ? byPercent && percent !== null ? formatNudgeMessage(percent) : foldable >= 2 * config.compress.minFoldTokens ? formatLongIterationNudge(turnsSince, foldable) : null
+      ? byPercent && percent !== null ? formatNudgeMessage(percent) : foldable >= 2 * config.compress.minFoldTokens ? formatLongIterationNudge(iterTurns, foldable) : null
       : null;
     if (nudge) {
       ensureState().lastNudgeEntryId = event.messageEntryId;

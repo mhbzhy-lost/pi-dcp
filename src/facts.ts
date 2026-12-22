@@ -45,19 +45,20 @@ const WRITE_TOOLS = new Set(["write", "edit"]);
 const isApplyPatch = (name: string) => /(?:^|__)apply_patch$/.test(name);
 const MAX_TOUCHED_FILES = 12, MAX_SPILL_PATHS = 5, TOUCHED_PATH_CHARS = 120, SPILL_PATH_CHARS = 140;
 /** L1 placeholders carry the file L1 spilled for an entry; L2 must keep that pointer once the placeholder is folded away. */
-const L1_PLACEHOLDER_SPILL_RE = /Full output: (.+?) \(use read to inspect\)/;
+const L1_PLACEHOLDER_SPILL_RE = /^\[dcp: [^\n]+\. Full output: ([^\n]+?) \(use read to inspect\)\]$/;
 
-/** Deterministic fold footers: files touched by successful write/edit/apply_patch calls and raw-log spill paths (details or L1 placeholder) inside the folded span. */
-export function extractFoldFacts(sortedIdx: readonly number[], contextEntries: readonly ProjectedSessionEntry[], byCallId: ReadonlyMap<string, ToolCallInfo>): { touchedFiles: string[]; spillPaths: string[] } {
+/** Deterministic fold footers: files touched by successful write/edit/apply_patch calls and raw-log spill paths (details or pruned L1 placeholder) inside the folded span. */
+export function extractFoldFacts(sortedIdx: readonly number[], contextEntries: readonly ProjectedSessionEntry[], byCallId: ReadonlyMap<string, ToolCallInfo>, prunedIds?: ReadonlySet<string>): { touchedFiles: string[]; spillPaths: string[] } {
   const files = new Map<string, string>(), spills = new Map<string, string>();
   const add = (list: Map<string, string>, value: string, maxChars: number) => {
     if (value && !list.has(value)) list.set(value, value.length > maxChars ? `${value.slice(0, maxChars - 1)}…` : value);
   };
   for (const i of sortedIdx) {
+    const isPruned = !prunedIds || prunedIds.has(contextEntries[i]!.sourceEntry.id);
     for (const msg of contextEntries[i]!.messages) {
       if (msg.role !== "toolResult") continue;
       const text = msg.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n");
-      const spill = extractSpillPath(msg.details) ?? L1_PLACEHOLDER_SPILL_RE.exec(text)?.[1];
+      const spill = extractSpillPath(msg.details) ?? (isPruned ? L1_PLACEHOLDER_SPILL_RE.exec(text)?.[1] : undefined);
       if (spill) add(spills, spill, SPILL_PATH_CHARS);
       if (msg.isError) continue;
       const call = byCallId.get(msg.toolCallId);
@@ -93,11 +94,12 @@ export function selectL1Candidates<T extends { index: number; saved: number }>(p
   const prefix = [0];
   for (const t of p.entryTokens) prefix.push(prefix[prefix.length - 1]! + t);
   const bestStart = (list: readonly T[], bound: number): number => {
-    let best = -1, bestScore = 0, suffix = 0;
+    let best = -1, bestScore = 0, suffix = 0, afterTok = 0;
     for (let k = list.length - 1; k >= 0; k--) {
       suffix += list[k]!.saved;
+      const between = Math.max(0, prefix[bound]! - prefix[list[k]!.index + 1]! - afterTok);
+      afterTok += p.entryTokens[list[k]!.index]!;
       if (suffix < p.minBatchSaveTokens) continue;
-      const between = prefix[bound]! - prefix[list[k]!.index + 1]! - suffix;
       const score = suffix - p.recomputePenaltyRatio * between;
       if (score > bestScore) { bestScore = score; best = k; }
     }

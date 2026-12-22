@@ -123,7 +123,7 @@ export function planMonotoneFold(params: {
     const foldedEntryIds = sortedIdx.map((i) => contextEntries[i]!.sourceEntry.id);
     const plan: PendingCompressPlan = {
       toolCallId: currentToolCallId, topic, summary, foldedEntryIds, endEntryId: foldedEntryIds[foldedEntryIds.length - 1]!, foldedAfterLastUser, keepRecentTurns, preservedUsersText,
-      ...extractFoldFacts(sortedIdx, contextEntries, byCallId), compressedTokens, summaryTokens: 0, foldNumber: state.foldCount + 1,
+      ...extractFoldFacts(sortedIdx, contextEntries, byCallId, new Set(state.prunedEntryIds)), compressedTokens, summaryTokens: 0, foldNumber: state.foldCount + 1,
     };
     // Retention budget counts the fully rendered result (header, preserved prompts, Touched Files / Raw Logs footers) plus the
     // summary itself, so footers can never push the real retention past maxRetentionRatio. Iterate until the digit count settles.

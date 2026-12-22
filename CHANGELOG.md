@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.1] - 2026-12-22
+
+### Fixed
+
+- **L1 suffix score**: track downstream selected entry tokens separately from the current candidate so `between` never goes negative when adjacent candidates are scored.
+- **L2 Raw Logs extraction**: anchor the L1 placeholder spill regex to full `[dcp: ...]` placeholders and restrict fallback extraction to entries recorded in `state.prunedEntryIds`, preventing arbitrary tool output substrings from spoofing `### Raw Logs`.
+- **Percent nudge counter**: keep `byPercent` turn counting anchored only to prior folds/nudges so mid-session user prompts do not reset percentage-based reminders.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

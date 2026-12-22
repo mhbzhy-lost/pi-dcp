@@ -8,7 +8,7 @@ import { DEFAULT_CONFIG, loadConfig } from "../src/types.ts";
 test("package.json declares pi.extensions pointing to ./index.ts, type module, and exact pinned pi devDependencies", () => {
   const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8"));
   assert.equal(pkg.name, "@mhbzhy-lost/pi-dcp");
-  assert.equal(pkg.version, "1.1.0");
+  assert.equal(pkg.version, "1.1.1");
   assert.equal(pkg.type, "module");
   assert.equal(pkg.license, "MIT");
   assert.deepEqual(pkg.pi, { extensions: ["./index.ts"] });

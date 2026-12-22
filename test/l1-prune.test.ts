@@ -366,3 +366,18 @@ test("extractErrorLines keeps trimmed first/last non-empty lines, dedupes identi
   assert.equal(isTruncatedWithoutSpill({ outputGuard: { truncated: false } }), false);
   assert.equal(isTruncatedWithoutSpill(undefined), false);
 });
+
+test("selectL1Candidates does not double-subtract current candidate saved tokens (adjacent candidates stay >= 0)", async () => {
+  const { selectL1Candidates } = await import("../src/facts.ts");
+  const res = selectL1Candidates({
+    candidates: [{ index: 0, saved: 100 }, { index: 1, saved: 10_000 }],
+    entryTokens: [100, 10_000],
+    cutIndex: 2,
+    isCold: false,
+    minBatchSaveTokens: 10_000,
+    coldCacheMinSaveTokens: 100,
+    recomputePenaltyRatio: 0.25,
+  });
+  assert.equal(res.reason, "min-batch");
+  assert.deepEqual(res.selected.map((c) => c.index), [0, 1]);
+});
